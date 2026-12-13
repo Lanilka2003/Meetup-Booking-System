@@ -1,0 +1,33 @@
+version = 0.1
+
+[default.global.parameters]
+region = "ap-southeast-1"
+profile = "meetup"
+
+[default.build.parameters]
+template_file = "template.yaml"
+cached = true
+parallel = true
+
+[default.validate.parameters]
+template_file = "template.yaml"
+lint = true
+
+[default.deploy.parameters]
+stack_name = "meetup-booking-prod"
+region = "ap-southeast-1"
+profile = "meetup"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+# Owner login, alarm emails and the "From" address of booking emails:
+parameter_overrides = "Stage=prod OwnerEmail=rathnaweeralanillka90@gmail.com AlarmEmail=rathnaweeralanillka90@gmail.com SenderEmail=rathnaweeralanillka90@gmail.com BusinessTimeZone=Asia/Colombo DefaultCountryCode=LK"
+
+[dev.deploy.parameters]
+stack_name = "meetup-booking-dev"
+region = "ap-southeast-1"
+profile = "meetup"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+parameter_overrides = "Stage=dev OwnerEmail=rathnaweeralanillka90@gmail.com AlarmEmail=rathnaweeralanillka90@gmail.com SenderEmail=rathnaweeralanillka90@gmail.com BusinessTimeZone=Asia/Colombo DefaultCountryCode=LK"

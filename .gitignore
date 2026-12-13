@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.aws-sam/
+.expo/
+*.log
+.env
+.env.*
+!.env.example
+coverage/

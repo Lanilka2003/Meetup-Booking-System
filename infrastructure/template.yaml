@@ -1,0 +1,786 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Meetup Booking Management System - Cognito, HTTP API, Lambda, DynamoDB, SQS,
+  Secrets Manager, Gmail SMTP (email), End User Messaging (SMS), SNS and CloudWatch
+  (region ap-southeast-1).
+
+# ---------------------------------------------------------------------------
+# Parameters
+# ---------------------------------------------------------------------------
+Parameters:
+  Stage:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, prod]
+    Description: Deployment stage. prod uses the plain resource names (MeetupBooking, ...).
+  OwnerEmail:
+    Type: String
+    Description: >
+      Email of the company owner. Only this address may sign up in the app with the Owner
+      role; it joins the Owner group as soon as the email code is confirmed.
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+  AlarmEmail:
+    Type: String
+    Description: Email that receives CloudWatch alarm notifications (confirm the SNS subscription email).
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+  BusinessTimeZone:
+    Type: String
+    Default: Asia/Colombo
+    Description: IANA time zone used for "today" and "upcoming" booking calculations.
+  CompanyName:
+    Type: String
+    Default: Our Company
+    Description: Value of the {{company_name}} template placeholder.
+  DefaultCountryCode:
+    Type: String
+    Default: LK
+    Description: ISO country used when staff type a local number (e.g. 0771234567 -> +94771234567).
+  SenderEmail:
+    Type: String
+    Description: >
+      Gmail address booking emails are sent FROM (via Gmail's SMTP server).
+      Its App Password goes into the meetup-booking/<stage>/email secret after deploy.
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+  SmsSenderId:
+    Type: String
+    Default: ""
+    Description: >
+      Optional alphanumeric sender name shown on SMS (max 11 chars, e.g. MEETUPS) where
+      the destination country allows it. Leave empty to use AWS's default sender.
+    AllowedPattern: "^[A-Za-z0-9]{0,11}$"
+
+Conditions:
+  IsProd: !Equals [!Ref Stage, prod]
+
+# ---------------------------------------------------------------------------
+# Globals - shared Lambda settings
+# ---------------------------------------------------------------------------
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 15
+    Tracing: Active
+    CodeUri: ../backend
+    LoggingConfig:
+      LogFormat: JSON
+      ApplicationLogLevel: INFO
+      SystemLogLevel: WARN
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+        TABLE_NAME: !Ref MeetupTable
+        BUSINESS_TIME_ZONE: !Ref BusinessTimeZone
+        COMPANY_NAME: !Ref CompanyName
+        DEFAULT_COUNTRY_CODE: !Ref DefaultCountryCode
+        NODE_OPTIONS: --enable-source-maps
+
+Resources:
+  # =========================================================================
+  # Amazon Cognito - authentication
+  # =========================================================================
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Join ["", ["MeetupBookingUsers", !If [IsProd, "", !Sub "-${Stage}"]]]
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      UsernameConfiguration:
+        CaseSensitive: false
+      # Self sign-up from the app (Owner / Manager / Coordinator). Safety:
+      #  - PreSignUp: only OwnerEmail may ask for Owner
+      #  - the email must be verified with a code
+      #  - PreAuthentication: Manager / Coordinator can't sign in until the owner
+      #    approves them (adds them to a group)
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: Your Meetup Booking verification code
+        EmailMessage: "Your Meetup Booking verification code is {####}. Enter it in the app to finish creating your account."
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate: [email] # keep the old email until the new one is verified
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 7
+      MfaConfiguration: OPTIONAL
+      EnabledMfas: [SOFTWARE_TOKEN_MFA]
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: name
+          AttributeDataType: String
+          Required: false
+          Mutable: true
+        - Name: requested_role # custom:requested_role - role chosen at sign-up (the group decides real access)
+          AttributeDataType: String
+          Required: false
+          Mutable: true
+          StringAttributeConstraints: { MinLength: "1", MaxLength: "20" }
+      DeletionProtection: ACTIVE
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: MeetupBookingMobile
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false # public mobile client - never embed a secret
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH # used by the app (password goes to Cognito over TLS only)
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      ReadAttributes: [email, email_verified, name, custom:requested_role]
+      WriteAttributes: [email, name, custom:requested_role] # needed by SignUp
+
+  OwnerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: Owner
+      Description: Company owner - full access, approves new accounts
+      Precedence: 1
+
+  ManagerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: Manager
+      Description: Manages coordinator accounts and message templates
+      Precedence: 2
+
+  CoordinatorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: Coordinator
+      Description: Manages customers, bookings and messages
+      Precedence: 3
+
+  # ---- Cognito triggers (sign-up rules + approval gate) --------------------
+  # Their IAM policies name the pool by pattern, not !GetAtt UserPool.Arn,
+  # because the pool already depends on these functions (circular otherwise).
+  PreSignUpFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [src/handlers/auth/pre-sign-up.ts] }
+    Properties:
+      FunctionName: !Sub meetup-auth-pre-sign-up-${Stage}
+      Handler: pre-sign-up.handler
+      Timeout: 5
+      Environment:
+        Variables:
+          OWNER_EMAIL: !Ref OwnerEmail
+      Events:
+        Trigger: { Type: Cognito, Properties: { UserPool: !Ref UserPool, Trigger: PreSignUp } }
+
+  PostConfirmationFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [src/handlers/auth/post-confirmation.ts] }
+    Properties:
+      FunctionName: !Sub meetup-auth-post-confirmation-${Stage}
+      Handler: post-confirmation.handler
+      Timeout: 5
+      Environment:
+        Variables:
+          OWNER_EMAIL: !Ref OwnerEmail
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [cognito-idp:AdminAddUserToGroup]
+              Resource: !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*
+      Events:
+        Trigger: { Type: Cognito, Properties: { UserPool: !Ref UserPool, Trigger: PostConfirmation } }
+
+  PreAuthenticationFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [src/handlers/auth/pre-authentication.ts] }
+    Properties:
+      FunctionName: !Sub meetup-auth-pre-authentication-${Stage}
+      Handler: pre-authentication.handler
+      Timeout: 5
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [cognito-idp:AdminListGroupsForUser]
+              Resource: !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*
+      Events:
+        Trigger: { Type: Cognito, Properties: { UserPool: !Ref UserPool, Trigger: PreAuthentication } }
+
+  # =========================================================================
+  # Amazon DynamoDB - single table
+  # =========================================================================
+  MeetupTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Join ["", ["MeetupBooking", !If [IsProd, "", !Sub "-${Stage}"]]]
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - { AttributeName: PK, AttributeType: S }
+        - { AttributeName: SK, AttributeType: S }
+        - { AttributeName: GSI1PK, AttributeType: S }
+        - { AttributeName: GSI1SK, AttributeType: S }
+        - { AttributeName: GSI2PK, AttributeType: S }
+        - { AttributeName: GSI2SK, AttributeType: S }
+        - { AttributeName: GSI3PK, AttributeType: S }
+        - { AttributeName: GSI3SK, AttributeType: S }
+        - { AttributeName: GSI4PK, AttributeType: S }
+        - { AttributeName: GSI4SK, AttributeType: S }
+      KeySchema:
+        - { AttributeName: PK, KeyType: HASH }
+        - { AttributeName: SK, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1 # customer -> bookings / messages
+          KeySchema:
+            - { AttributeName: GSI1PK, KeyType: HASH }
+            - { AttributeName: GSI1SK, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+        - IndexName: GSI2 # bookings by month/date, customers by phone prefix
+          KeySchema:
+            - { AttributeName: GSI2PK, KeyType: HASH }
+            - { AttributeName: GSI2SK, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+        - IndexName: GSI3 # bookings / messages by status
+          KeySchema:
+            - { AttributeName: GSI3PK, KeyType: HASH }
+            - { AttributeName: GSI3SK, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+        - IndexName: GSI4 # items by type (names, recent)
+          KeySchema:
+            - { AttributeName: GSI4PK, KeyType: HASH }
+            - { AttributeName: GSI4SK, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+
+  # =========================================================================
+  # Amazon SQS - customer message queue (WhatsApp, email, SMS jobs) + DLQ
+  # =========================================================================
+  MessageDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Join ["", ["MeetupBookingMessageDLQ", !If [IsProd, "", !Sub "-${Stage}"]]]
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  MessageQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Join ["", ["MeetupBookingMessageQueue", !If [IsProd, "", !Sub "-${Stage}"]]]
+      VisibilityTimeout: 180 # 6 x sender Lambda timeout (30 s)
+      MessageRetentionPeriod: 345600 # 4 days
+      ReceiveMessageWaitTimeSeconds: 20 # long polling
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt MessageDLQ.Arn
+        maxReceiveCount: 5
+
+  MessageQueuesPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref MessageQueue, !Ref MessageDLQ]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource: [!GetAtt MessageQueue.Arn, !GetAtt MessageDLQ.Arn]
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # =========================================================================
+  # AWS Secrets Manager - WhatsApp credentials
+  # Fill the real values in the console AFTER the first deploy.
+  # Do not change SecretString here afterwards, or CloudFormation would reset it.
+  # =========================================================================
+  WhatsAppSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub meetup-booking/${Stage}/whatsapp
+      Description: Meta WhatsApp Cloud API credentials for the Meetup Booking system
+      SecretString: '{"accessToken":"REPLACE_ME","phoneNumberId":"REPLACE_ME","businessAccountId":"REPLACE_ME","appSecret":"REPLACE_ME","webhookVerifyToken":"REPLACE_ME","graphApiVersion":"v23.0"}'
+
+  # =========================================================================
+  # API Gateway HTTP API + Cognito JWT authorizer
+  # =========================================================================
+  ApiAccessLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/apigateway/meetup-booking-${Stage}
+      RetentionInDays: 30
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Name: !Sub MeetupBookingApi-${Stage}
+      StageName: $default
+      DisableExecuteApiEndpoint: false
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 20
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogs.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","time":"$context.requestTime","method":"$context.httpMethod","route":"$context.routeKey","status":"$context.status","latency":"$context.responseLatency","integrationError":"$context.integrationErrorMessage","authError":"$context.authorizer.error","user":"$context.authorizer.claims.username"}'
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience:
+                - !Ref UserPoolClient
+
+  # =========================================================================
+  # Lambda functions - one per domain, each with its own least-privilege role
+  # =========================================================================
+  CustomersFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [src/handlers/customers/index.ts] }
+    Properties:
+      FunctionName: !Sub meetup-customers-${Stage}
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query, dynamodb:ConditionCheckItem]
+              Resource: [!GetAtt MeetupTable.Arn, !Sub "${MeetupTable.Arn}/index/*"]
+      Events:
+        Create: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/customers" } }
+        List: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/customers" } }
+        Lookup: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/customers/lookup" } }
+        Get: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/customers/{phone}" } }
+        Update: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: PUT, Path: "/customers/{phone}" } }
+        History: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/customers/{phone}/bookings" } }
+
+  BookingsFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [src/handlers/bookings/index.ts] }
+    Properties:
+      FunctionName: !Sub meetup-bookings-${Stage}
+      Handler: index.handler
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref MessageQueue
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query, dynamodb:ConditionCheckItem]
+              Resource: [!GetAtt MeetupTable.Arn, !Sub "${MeetupTable.Arn}/index/*"]
+            - Effect: Allow
+              Action: [sqs:SendMessage]
+              Resource: !GetAtt MessageQueue.Arn
+      Events:
+        Create: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/bookings" } }
+        List: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/bookings" } }
+        Get: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/bookings/{id}" } }
+        Update: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: PUT, Path: "/bookings/{id}" } }
+        Cancel: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: DELETE, Path: "/bookings/{id}" } }
+
+  MessagesFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [src/handlers/messages/index.ts] }
+    Properties:
+      FunctionName: !Sub meetup-messages-${Stage}
+      Handler: index.handler
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref MessageQueue
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query]
+              Resource: [!GetAtt MeetupTable.Arn, !Sub "${MeetupTable.Arn}/index/*"]
+            - Effect: Allow
+              Action: [sqs:SendMessage]
+              Resource: !GetAtt MessageQueue.Arn
+      Events:
+        List: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/messages" } }
+        Preview: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/messages/preview" } }
+        Get: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/messages/{id}" } }
+        Resend: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/messages/{id}/resend" } }
+
+  TemplatesFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [src/handlers/templates/index.ts] }
+    Properties:
+      FunctionName: !Sub meetup-templates-${Stage}
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query]
+              Resource: [!GetAtt MeetupTable.Arn, !Sub "${MeetupTable.Arn}/index/*"]
+      Events:
+        List: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/templates" } }
+        Create: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/templates" } }
+        Update: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: PUT, Path: "/templates/{id}" } }
+        Delete: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: DELETE, Path: "/templates/{id}" } }
+
+  DashboardFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [src/handlers/dashboard/index.ts] }
+    Properties:
+      FunctionName: !Sub meetup-dashboard-${Stage}
+      Handler: index.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query]
+              Resource: [!GetAtt MeetupTable.Arn, !Sub "${MeetupTable.Arn}/index/*"]
+      Events:
+        Get: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/dashboard" } }
+
+  UsersFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [src/handlers/users/index.ts] }
+    Properties:
+      FunctionName: !Sub meetup-users-${Stage}
+      Handler: index.handler
+      Environment:
+        Variables:
+          USER_POOL_ID: !Ref UserPool
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - cognito-idp:AdminGetUser
+                - cognito-idp:AdminDeleteUser
+                - cognito-idp:AdminDisableUser
+                - cognito-idp:AdminEnableUser
+                - cognito-idp:AdminAddUserToGroup
+                - cognito-idp:AdminRemoveUserFromGroup
+                - cognito-idp:AdminListGroupsForUser
+                - cognito-idp:AdminUserGlobalSignOut
+                - cognito-idp:ListUsers
+                - cognito-idp:ListUsersInGroup
+              Resource: !GetAtt UserPool.Arn
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt MeetupTable.Arn
+      Events:
+        List: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/users" } }
+        Approve: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/users/{username}/approve" } }
+        Reject: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: DELETE, Path: "/users/{username}" } }
+        Update: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: PUT, Path: "/users/{username}" } }
+        Disable: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/users/{username}/disable" } }
+        Enable: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/users/{username}/enable" } }
+
+  # Sends every customer message: WhatsApp (Meta), Email (Gmail SMTP) and SMS (End User Messaging)
+  MessageSenderFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [src/handlers/notifications/sender.ts] }
+    Properties:
+      FunctionName: !Sub meetup-message-sender-${Stage}
+      Handler: sender.handler
+      Timeout: 30
+      Environment:
+        Variables:
+          WHATSAPP_SECRET_ID: !Ref WhatsAppSecret
+          SENDER_EMAIL: !Ref SenderEmail
+          EMAIL_SECRET_ID: !Ref EmailSecret
+          SMS_CONFIGURATION_SET: !Ref SmsConfigurationSet
+          SMS_SENDER_ID: !Ref SmsSenderId
+          MAX_RECEIVE_COUNT: "5"
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query, dynamodb:ConditionCheckItem]
+              Resource: [!GetAtt MeetupTable.Arn, !Sub "${MeetupTable.Arn}/index/*"]
+            # WhatsApp token + Gmail App Password (only these two secrets)
+            - Effect: Allow
+              Action: [secretsmanager:GetSecretValue]
+              Resource: [!Ref WhatsAppSecret, !Ref EmailSecret]
+            # SMS: send text messages (sender IDs / numbers are chosen by AWS for the destination country)
+            - Effect: Allow
+              Action: [sms-voice:SendTextMessage]
+              Resource: "*"
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt MessageQueue.Arn
+            BatchSize: 5
+            MaximumBatchingWindowInSeconds: 2
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 5
+
+  WhatsAppWebhookFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [src/handlers/webhooks/whatsapp.ts] }
+    Properties:
+      FunctionName: !Sub meetup-whatsapp-webhook-${Stage}
+      Handler: whatsapp.handler
+      Environment:
+        Variables:
+          WHATSAPP_SECRET_ID: !Ref WhatsAppSecret
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource: !GetAtt MeetupTable.Arn
+            - Effect: Allow
+              Action: [secretsmanager:GetSecretValue]
+              Resource: !Ref WhatsAppSecret
+      Events:
+        Verify:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: GET, Path: "/webhooks/whatsapp", Auth: { Authorizer: NONE } }
+        Receive:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Method: POST, Path: "/webhooks/whatsapp", Auth: { Authorizer: NONE } }
+
+  # =========================================================================
+  # Email - sent through Gmail's SMTP server (smtp.gmail.com:465)
+  # Fill the real App Password in the console AFTER the first deploy.
+  # Do not change SecretString here afterwards, or CloudFormation would reset it.
+  # =========================================================================
+  EmailSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub meetup-booking/${Stage}/email
+      Description: Gmail SMTP login used to send booking emails
+      SecretString: !Sub '{"smtpHost":"smtp.gmail.com","smtpPort":465,"user":"${SenderEmail}","appPassword":"REPLACE_ME","fromName":"${CompanyName}"}'
+
+  # =========================================================================
+  # AWS End User Messaging SMS - normal text messages
+  # =========================================================================
+  SmsConfigurationSet:
+    Type: AWS::SMSVOICE::ConfigurationSet
+    Properties:
+      ConfigurationSetName: !Sub meetup-booking-sms-${Stage}
+      EventDestinations:
+        - EventDestinationName: delivery-status
+          Enabled: true
+          MatchingEventTypes: [TEXT_SENT, TEXT_DELIVERED, TEXT_BLOCKED, TEXT_INVALID, TEXT_UNREACHABLE, TEXT_CARRIER_UNREACHABLE, TEXT_TTL_EXPIRED, TEXT_SPAM, TEXT_UNKNOWN]
+          SnsDestination:
+            TopicArn: !Ref MessageEventsTopic
+
+  # =========================================================================
+  # SMS delivery events → Lambda that updates message status
+  # (Gmail SMTP has no delivery events: emails are marked "Sent" once Gmail accepts them)
+  # =========================================================================
+  MessageEventsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub meetup-message-events-${Stage}
+      KmsMasterKeyId: alias/aws/sns
+
+  MessageEventsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref MessageEventsTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSmsToPublish
+            Effect: Allow
+            Principal:
+              Service: sms-voice.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref MessageEventsTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  MessageEventsFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [src/handlers/notifications/events.ts] }
+    Properties:
+      FunctionName: !Sub meetup-message-events-${Stage}
+      Handler: events.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource: !GetAtt MeetupTable.Arn
+      Events:
+        DeliveryEvents:
+          Type: SNS
+          Properties:
+            Topic: !Ref MessageEventsTopic
+
+  # Log groups with 30-day retention (otherwise Lambda keeps logs forever)
+  CustomersLogs: { Type: AWS::Logs::LogGroup, Properties: { LogGroupName: !Sub "/aws/lambda/${CustomersFunction}", RetentionInDays: 30 } }
+  BookingsLogs: { Type: AWS::Logs::LogGroup, Properties: { LogGroupName: !Sub "/aws/lambda/${BookingsFunction}", RetentionInDays: 30 } }
+  MessagesLogs: { Type: AWS::Logs::LogGroup, Properties: { LogGroupName: !Sub "/aws/lambda/${MessagesFunction}", RetentionInDays: 30 } }
+  TemplatesLogs: { Type: AWS::Logs::LogGroup, Properties: { LogGroupName: !Sub "/aws/lambda/${TemplatesFunction}", RetentionInDays: 30 } }
+  DashboardLogs: { Type: AWS::Logs::LogGroup, Properties: { LogGroupName: !Sub "/aws/lambda/${DashboardFunction}", RetentionInDays: 30 } }
+  UsersLogs: { Type: AWS::Logs::LogGroup, Properties: { LogGroupName: !Sub "/aws/lambda/${UsersFunction}", RetentionInDays: 30 } }
+  PreSignUpLogs: { Type: AWS::Logs::LogGroup, Properties: { LogGroupName: !Sub "/aws/lambda/${PreSignUpFunction}", RetentionInDays: 30 } }
+  PostConfirmationLogs: { Type: AWS::Logs::LogGroup, Properties: { LogGroupName: !Sub "/aws/lambda/${PostConfirmationFunction}", RetentionInDays: 30 } }
+  PreAuthenticationLogs: { Type: AWS::Logs::LogGroup, Properties: { LogGroupName: !Sub "/aws/lambda/${PreAuthenticationFunction}", RetentionInDays: 30 } }
+  SenderLogs: { Type: AWS::Logs::LogGroup, Properties: { LogGroupName: !Sub "/aws/lambda/${MessageSenderFunction}", RetentionInDays: 30 } }
+  WebhookLogs: { Type: AWS::Logs::LogGroup, Properties: { LogGroupName: !Sub "/aws/lambda/${WhatsAppWebhookFunction}", RetentionInDays: 30 } }
+  EventsLogs: { Type: AWS::Logs::LogGroup, Properties: { LogGroupName: !Sub "/aws/lambda/${MessageEventsFunction}", RetentionInDays: 30 } }
+
+  # =========================================================================
+  # Monitoring - SNS topic + CloudWatch alarms
+  # =========================================================================
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub meetup-booking-alarms-${Stage}
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlarmEmail
+
+  DLQNotEmptyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub meetup-${Stage}-message-dlq-not-empty
+      AlarmDescription: Customer message jobs (WhatsApp, email or SMS) failed 5 times and moved to the DLQ.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt MessageDLQ.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  SenderErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub meetup-${Stage}-message-sender-errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref MessageSenderFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  WebhookErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub meetup-${Stage}-whatsapp-webhook-errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref WhatsAppWebhookFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub meetup-${Stage}-api-5xx
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - { Name: ApiId, Value: !Ref HttpApi }
+        - { Name: Stage, Value: $default }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+# ---------------------------------------------------------------------------
+# Outputs - copy these into mobile/.env and the Meta webhook settings
+# ---------------------------------------------------------------------------
+Outputs:
+  Region:
+    Value: !Ref AWS::Region
+  ApiUrl:
+    Description: Base URL for the mobile app (EXPO_PUBLIC_API_URL)
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  WhatsAppWebhookUrl:
+    Description: Callback URL to paste into Meta App > WhatsApp > Configuration
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/webhooks/whatsapp
+  UserPoolId:
+    Description: EXPO_PUBLIC_USER_POOL_ID
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: EXPO_PUBLIC_USER_POOL_CLIENT_ID
+    Value: !Ref UserPoolClient
+  TableName:
+    Value: !Ref MeetupTable
+  QueueUrl:
+    Value: !Ref MessageQueue
+  DeadLetterQueueUrl:
+    Value: !Ref MessageDLQ
+  WhatsAppSecretArn:
+    Value: !Ref WhatsAppSecret
+  SenderEmail:
+    Description: Booking emails are sent from this Gmail address
+    Value: !Ref SenderEmail
+  EmailSecretArn:
+    Description: Paste the Gmail App Password into this secret (appPassword)
+    Value: !Ref EmailSecret
+  SmsConfigurationSetName:
+    Value: !Ref SmsConfigurationSet
